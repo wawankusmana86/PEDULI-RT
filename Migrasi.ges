@@ -1,0 +1,73 @@
+/**
+ * Migrasi.gs — impor/sinkronisasi dari spreadsheet LAMA (buku kas / data warga Excel→Sheets)
+ * Prinsip: sumber hanya DIBACA · cocok berdasar NAMA HEADER · upsert idempoten · dry-run dulu · delta-sync bisa diulang.
+ * Cara pakai (dari editor Apps Script):
+ *   1) migrasiPindai('ID_SPREADSHEET_LAMA')   → lihat hitungan tambah/ubah/lewati di Log (tidak menulis)
+ *   2) migrasiJalankan('ID_SPREADSHEET_LAMA') → eksekusi; ulangi sebelum cutover untuk delta-sync
+ * Sheet sumber yang dikenali (nama bebas huruf besar/kecil): KK, Warga, Kas. Header minimal sama dengan skema LIWET.
+ */
+function migOpenSource_(idOrUrl) {
+  var m = String(idOrUrl).match(/\/d\/([A-Za-z0-9_-]{20,})/), id = m ? m[1] : String(idOrUrl).trim();
+  if (id === props_().getProperty('SPREADSHEET_ID')) throw new Error('Itu spreadsheet aplikasi baru. Masukkan ID spreadsheet LAMA.');
+  try { return SpreadsheetApp.openById(id); } catch (e) { throw new Error('Spreadsheet tidak bisa dibuka. Pastikan ID benar & satu akun Google.'); }
+}
+function migRead_(ss, name) {
+  var sh = ss.getSheets().filter(function (s) { return s.getName().toLowerCase() === name.toLowerCase(); })[0];
+  if (!sh) return null;
+  var v = sh.getDataRange().getValues(); if (v.length <= 1) return [];
+  var h = v[0].map(String);
+  return v.slice(1).filter(function (r) { return r.join('') !== ''; }).map(function (r) {
+    var o = {}; h.forEach(function (k, i) { if (k) o[k.trim()] = norm_(r[i]); }); return o;
+  });
+}
+/** Upsert batch idempoten pada sheet aplikasi baru (satu baca, satu tulis). */
+function migUpsert_(plan, dryRun) {
+  var sh = ss_().getSheetByName(plan.target), v = sh.getDataRange().getValues(), h = v[0].map(String), idx = {};
+  for (var r = 1; r < v.length; r++) { var o = {}; h.forEach(function (k, i) { o[k] = norm_(v[r][i]); }); var k0 = plan.key(o); if (k0) idx[k0] = r; }
+  var res = { tambah: 0, ubah: 0, lewati: 0 }, baru = [], seen = {};
+  plan.rows.forEach(function (src) {
+    var k = plan.key(src); if (!k || seen[k]) { res.lewati++; return; } seen[k] = 1;
+    if (idx[k] !== undefined) {
+      var row = v[idx[k]], changed = false;
+      (plan.updatable || []).forEach(function (f) {
+        var i = h.indexOf(f); if (i < 0 || src[f] === undefined || src[f] === '') return;
+        if (String(row[i]) !== String(src[f])) { row[i] = src[f]; changed = true; }
+      });
+      changed ? res.ubah++ : res.lewati++;
+    } else {
+      if (plan.defaults) for (var d in plan.defaults) if (src[d] === undefined || src[d] === '') src[d] = typeof plan.defaults[d] === 'function' ? plan.defaults[d](src) : plan.defaults[d];
+      baru.push(h.map(function (f) { return src[f] !== undefined ? src[f] : ''; })); res.tambah++;
+    }
+  });
+  if (!dryRun && (res.ubah || baru.length)) {
+    var all = v.concat(baru), rng = sh.getRange(1, 1, all.length, h.length);
+    if (all.length > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), all.length - sh.getMaxRows() + 20);
+    sh.getRange(2, 1, all.length - 1, h.length).setNumberFormat('@'); sh.getRange(1, 1, all.length, h.length).setValues(all); bust_(plan.target);
+  }
+  return res;
+}
+function migPlans_(src) {
+  var kk = migRead_(src, 'KK'), wg = migRead_(src, 'Warga'), kas = migRead_(src, 'Kas');
+  return [
+    kk && { target: 'KK', rows: kk, key: function (o) { return String(o.no_kk || '').trim(); }, updatable: ['kepala_keluarga', 'blok', 'no_rumah', 'status_hunian', 'alamat', 'no_hp'],
+      defaults: { kk_id: function () { return 'KK' + uid_(); }, aktif: 'ya' } },
+    wg && { target: 'Warga', rows: wg, key: function (o) { return String(o.nik || '').trim(); }, updatable: ['nama', 'tgl_lahir', 'no_hp', 'kontak_darurat', 'jenis_kelamin', 'agama', 'status_pernikahan', 'hubungan_kk'],
+      defaults: { warga_id: function () { return 'W' + uid_(); }, aktif: 'ya' } },
+    kas && { target: 'Kas', rows: kas, key: function (o) { return [o.tanggal, o.tipe, o.kategori, o.nominal, o.keterangan].join('|'); }, updatable: [],
+      defaults: { kas_id: function () { return 'K' + uid_(); }, sumber: 'manual', periode: function (o) { return String(o.tanggal).substr(0, 7); } } }
+  ].filter(Boolean);
+}
+function migrasiPindai(idLama) { return migRun_(idLama, true); }
+function migrasiJalankan(idLama) { return migRun_(idLama, false); }
+function migRun_(idLama, dry) {
+  var lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    var src = migOpenSource_(idLama), out = {};
+    migPlans_(src).forEach(function (p) { out[p.target] = migUpsert_(p, dry); });
+    Logger.log((dry ? 'DRY-RUN ' : 'EKSEKUSI ') + JSON.stringify(out));
+    lock.releaseLock(); lock = { releaseLock: function () {} }; // log_ memakai lock sendiri (tidak bersarang)
+    if (!dry) log_(null, 'migrasi', JSON.stringify(out));
+    return ok_(out, dry ? 'Pindai selesai (tidak ada data ditulis).' : 'Migrasi selesai.');
+  } catch (e) { Logger.log('ERROR migrasi: ' + e); return fail_(e.message); }
+  finally { lock.releaseLock(); }
+}
